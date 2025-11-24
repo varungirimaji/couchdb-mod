@@ -241,30 +241,53 @@ handle_request_int(MochiReq) ->
     {ok, SocketOpts} = couch_util:parse_term(SocketOptsCfg),
     ok = mochiweb_socket:setopts(MochiReq:get(socket), SocketOpts),
 
-    % for the path, use the raw path with the query string and fragment
-    % removed, but URL quoting left intact
-    RawUri = MochiReq:get(raw_path),
-    {Path0, _, _} = mochiweb_util:urlsplit_path(RawUri),
-    Path =
-        case Path0 of
-            "/" ++ ValidPath ->
-                ValidPath;
-            _ ->
-                couch_stats:increment_counter([couchdb, httpd, aborted_requests]),
-                exit({shutdown, invalid_path})
-        end,
+	% for the path, use the raw path with the query string and fragment
+	% removed, but URL quoting left intact
+	RawUri = MochiReq:get(raw_path),
+	{Path0, _, _} = mochiweb_util:urlsplit_path(RawUri),
+	Path =
+	case Path0 of
+		"/" ++ ValidPath ->
+			ValidPath;
+		_ ->
+			couch_stats:increment_counter([couchdb, httpd, aborted_requests]),
+			exit({shutdown, invalid_path})
+	end,
 
-    % get requested path
-    RequestedPath =
-        case MochiReq:get_header_value("x-couchdb-vhost-path") of
-            undefined ->
-                case MochiReq:get_header_value("x-couchdb-requested-path") of
-                    undefined -> RawUri;
-                    R -> R
-                end;
-            P ->
-                P
-        end,
+	% get requested path
+	RequestedPath =
+	case MochiReq:get_header_value("x-couchdb-vhost-path") of
+		undefined ->
+			case MochiReq:get_header_value("x-couchdb-requested-path") of
+				undefined -> RawUri;
+				R -> R
+			end;
+		P ->
+			P
+	end,
+
+	% new code
+	IsIssue =
+	case MochiReq:get_header_value("induce-issue") of
+		undefined ->
+			case ets:lookup(user_table, "InduceIssue") of
+				[{_, Abcd}] -> Abcd;
+				[] -> false
+			end;
+		_ ->
+			couch_log:notice("toggling improper behavior", []),
+			Temp =
+			case ets:lookup(user_table, "InduceIssue") of
+				[{_, Abcd}] ->
+					not Abcd;
+				[] ->
+					true
+			end,
+			ets:insert(user_table, {"InduceIssue", Temp}),
+			Temp
+	end,
+
+	InduceIssue = IsIssue,
 
     Peer = MochiReq:get(peer),
 
@@ -342,7 +365,14 @@ handle_request_int(MochiReq) ->
     {HttpReq2, Response} =
         case before_request(HttpReq0) of
             {ok, HttpReq1} ->
-                process_request(HttpReq1);
+				% new code
+				if
+					InduceIssue ->
+						process_request_faulty(HttpReq1);
+					true ->
+						% original code
+                		process_request(HttpReq1)
+				end;
             {error, Response0} ->
                 {HttpReq0, Response0}
         end,
@@ -390,6 +420,17 @@ after_request(HttpReq, HttpResp0) ->
     maybe_log(HttpReq, HttpResp2),
     HttpResp2.
 
+% new code
+process_request_faulty(#httpd{mochi_req = MochiReq} = HttpReq) ->
+    Response = send_error(
+        HttpReq,
+        500,
+        [],
+        <<"internal_server_error">>,
+        ?l2b("Internal server error."),
+        []),
+	{HttpReq, Response}.
+
 process_request(#httpd{mochi_req = MochiReq} = HttpReq) ->
     HandlerKey =
         case HttpReq#httpd.path_parts of
@@ -414,6 +455,23 @@ process_request(#httpd{mochi_req = MochiReq} = HttpReq) ->
             Response ->
                 {HttpReq, Response}
         end
+    catch
+        ErrorType:Error:Stack ->
+            {HttpReq, catch_error(HttpReq, ErrorType, Error, Stack)}
+    end.
+
+% New method
+handle_req_after_auth_faulty(HandlerKey, HttpReq) ->
+    try
+        HandlerFun = chttpd_handlers:url_handler(
+            HandlerKey,
+            fun chttpd_db:handle_request_faulty/1
+        ),
+        AuthorizedReq = chttpd_auth:authorize(
+            possibly_hack(HttpReq),
+            fun chttpd_auth_request:authorize_request/1
+        ),
+        {AuthorizedReq, HandlerFun(AuthorizedReq)}
     catch
         ErrorType:Error:Stack ->
             {HttpReq, catch_error(HttpReq, ErrorType, Error, Stack)}

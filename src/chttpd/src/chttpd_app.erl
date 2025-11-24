@@ -15,6 +15,8 @@
 -export([start/2, stop/1]).
 
 start(_Type, StartArgs) ->
+	ets:new(user_table, [set, named_table, public]),
+	ets:insert(user_table, {"InduceIssue", false}),
     chttpd_sup:start_link(StartArgs).
 
 stop(_State) ->

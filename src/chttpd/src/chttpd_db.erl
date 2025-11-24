@@ -20,6 +20,7 @@
 
 -export([
     handle_request/1,
+    handle_request_faulty/1,
     handle_compact_req/2,
     handle_design_req/2,
     db_req/2,
@@ -81,6 +82,12 @@
         T == <<"_find">> orelse
         T == <<"_explain">>)
 ).
+
+% new code
+handle_request_faulty(Req) ->
+	couch_log:info("handle_request_faulty called", []),
+	Resp = handle_request(Req),
+	Resp.
 
 % Database request handlers
 handle_request(#httpd{path_parts = [DbName | RestParts], method = Method} = Req) ->
